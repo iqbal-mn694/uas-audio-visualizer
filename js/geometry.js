@@ -1,179 +1,311 @@
 /**
- * geometry.js — Geometry Builders
- * Each builder reads `fft` Float32Array and returns { pPos, pMag, pFreq, pPhase, lPos, lMag, lFreq }
- * All arrays are plain JS arrays pushed inline — no allocation inside inner loops.
+ * geometry.js
+ * Builds CPU-side geometry (point and line arrays) for each visualization mode.
+ * Each builder reads the current FFT data and returns typed arrays ready for
+ * upload to the GPU via WebGLEngine.draw().
  */
-const Geometry = (() => {
 
-  // Reusable scratch arrays — cleared per frame (avoids GC pressure)
+const Geometry = (() => {
+  /* ─── Shared Geometry Buffer ────────────────────────────────────── */
+
+  // All builders write into these shared arrays (reset each frame).
   const G = {
-    pPos:[], pMag:[], pFreq:[], pPhase:[],
-    lPos:[], lMag:[], lFreq:[]
+    pPos: [], pMag: [], pFreq: [], pPhase: [],
+    lPos: [], lMag: [], lFreq: [],
   };
 
+  /** Clears all geometry arrays for the next frame. */
   function reset() {
     G.pPos.length = G.pMag.length = G.pFreq.length = G.pPhase.length = 0;
     G.lPos.length = G.lMag.length = G.lFreq.length = 0;
   }
 
-  function pt(x,y,z,m,f,ph) {
-    G.pPos.push(x,y,z); G.pMag.push(m); G.pFreq.push(f); G.pPhase.push(ph);
-  }
-  function ln(x0,y0,z0, x1,y1,z1, m0,m1, f) {
-    G.lPos.push(x0,y0,z0, x1,y1,z1);
-    G.lMag.push(m0,m1); G.lFreq.push(f,f);
+  /* ─── Primitive Helpers ─────────────────────────────────────────── */
+
+  /**
+   * Pushes a single point vertex.
+   * @param {number} x, y, z  - Position.
+   * @param {number} mag       - Normalized magnitude [0, 1].
+   * @param {number} freq      - Normalized frequency [0, 1].
+   * @param {number} phase     - Per-vertex phase offset for animation.
+   */
+  function pushPoint(x, y, z, mag, freq, phase) {
+    G.pPos.push(x, y, z);
+    G.pMag.push(mag);
+    G.pFreq.push(freq);
+    G.pPhase.push(phase);
   }
 
-  // ── RADIAL: 3 concentric rings + spokes + outer burst ─────────────────────
-  function radial(fft, t, amp) {
+  /**
+   * Pushes a line segment (two vertices).
+   * @param {number} x0, y0, z0 - Start position.
+   * @param {number} x1, y1, z1 - End position.
+   * @param {number} mag0        - Magnitude at start vertex.
+   * @param {number} mag1        - Magnitude at end vertex.
+   * @param {number} freq        - Shared frequency for both vertices.
+   */
+  function pushLine(x0, y0, z0, x1, y1, z1, mag0, mag1, freq) {
+    G.lPos.push(x0, y0, z0, x1, y1, z1);
+    G.lMag.push(mag0, mag1);
+    G.lFreq.push(freq, freq);
+  }
+
+  /* ─── Visualization Modes ───────────────────────────────────────── */
+
+  /**
+   * Radial mode: three concentric rotating rings with radial spoke lines
+   * and a sparse outer ring of points.
+   *
+   * @param {Float32Array} fft - Normalized FFT magnitudes.
+   * @param {number}       t   - Current time in seconds.
+   * @param {number}       amp - Amplitude multiplier from UI.
+   * @returns {Object}         - Geometry buffer G.
+   */
+  function buildRadial(fft, t, amp) {
     reset();
     const N = fft.length;
-    const rings = [
-      { r:0.32, spd:0.40, dir: 1, zs:0.50 },
-      { r:0.58, spd:0.25, dir:-1, zs:0.40 },
-      { r:0.82, spd:0.14, dir: 1, zs:0.30 },
+
+    const RINGS = [
+      { r: 0.32, speed: 0.40, dir:  1, zScale: 0.50 },
+      { r: 0.58, speed: 0.25, dir: -1, zScale: 0.40 },
+      { r: 0.82, speed: 0.14, dir:  1, zScale: 0.30 },
     ];
 
-    // Store ring points so we can connect them with lines
-    const ringPts = rings.map(() => []);
+    // Build each ring — store vertex positions so we can connect them with lines.
+    const ringPositions = RINGS.map(() => []);
 
-    rings.forEach((rng, ri) => {
-      const off = rng.dir * t * rng.spd;
+    RINGS.forEach((ring, ringIdx) => {
+      const angleOffset = ring.dir * t * ring.speed;
+
       for (let i = 0; i < N; i++) {
-        const a = (i/N)*Math.PI*2 + off;
-        const m = fft[i];
-        const r = rng.r + m * amp * 0.27;
-        const x = r * Math.cos(a);
-        const y = r * Math.sin(a);
-        const z = m * amp * rng.zs * Math.sin(t*0.9 + i*0.15 + ri*1.2);
-        ringPts[ri].push(x,y,z);
-        pt(x,y,z, m, i/N, i*0.25+ri*2.1);
+        const angle = (i / N) * Math.PI * 2 + angleOffset;
+        const mag   = fft[i];
+        const r     = ring.r + mag * amp * 0.27;
+        const x     = r * Math.cos(angle);
+        const y     = r * Math.sin(angle);
+        const z     = mag * amp * ring.zScale * Math.sin(t * 0.9 + i * 0.15 + ringIdx * 1.2);
+
+        ringPositions[ringIdx].push(x, y, z);
+        pushPoint(x, y, z, mag, i / N, i * 0.25 + ringIdx * 2.1);
       }
-      // Ring lines
+
+      // Connect ring vertices with line segments (wraps around).
       for (let i = 0; i < N; i++) {
-        const ni = (i+1)%N;
-        const [ix,iy,iz] = [ringPts[ri][i*3], ringPts[ri][i*3+1], ringPts[ri][i*3+2]];
-        const [nx,ny,nz] = [ringPts[ri][ni*3],ringPts[ri][ni*3+1],ringPts[ri][ni*3+2]];
-        ln(ix,iy,iz, nx,ny,nz, fft[i], fft[ni], i/N);
+        const next  = (i + 1) % N;
+        const base  = i    * 3;
+        const baseN = next * 3;
+        const pos   = ringPositions[ringIdx];
+        pushLine(
+          pos[base],  pos[base + 1],  pos[base + 2],
+          pos[baseN], pos[baseN + 1], pos[baseN + 2],
+          fft[i], fft[next], i / N
+        );
       }
     });
 
-    // Spokes
+    // Sparse radial spokes from origin outward.
     for (let i = 0; i < N; i += 3) {
-      const a = (i/N)*Math.PI*2 + t*0.14;
-      const m = fft[i];
-      const or = 0.88 + m*amp*0.24;
-      ln(0,0,0, or*Math.cos(a), or*Math.sin(a), m*amp*0.4, 0, m, i/N);
+      const angle    = (i / N) * Math.PI * 2 + t * 0.14;
+      const mag      = fft[i];
+      const outerR   = 0.88 + mag * amp * 0.24;
+      pushLine(
+        0, 0, 0,
+        outerR * Math.cos(angle), outerR * Math.sin(angle), mag * amp * 0.4,
+        0, mag, i / N
+      );
     }
 
-    // Outer burst
+    // Outer halo points.
     for (let i = 0; i < N; i++) {
-      const a = (i/N)*Math.PI*2 + t*0.07;
-      const m = fft[i];
-      const r2 = 1.08 + m*amp*0.38;
-      pt(r2*Math.cos(a), r2*Math.sin(a), m*amp*0.18*Math.sin(t+i), m*0.7, i/N, i*0.1);
+      const angle = (i / N) * Math.PI * 2 + t * 0.07;
+      const mag   = fft[i];
+      const r     = 1.08 + mag * amp * 0.38;
+      pushPoint(
+        r * Math.cos(angle), r * Math.sin(angle),
+        mag * amp * 0.18 * Math.sin(t + i),
+        mag * 0.7, i / N, i * 0.1
+      );
     }
+
     return G;
   }
 
-  // ── SPHERE: Fibonacci sphere distribution ──────────────────────────────────
-  function sphere(fft, t, amp) {
+  /**
+   * Sphere mode: Fibonacci-distributed points on a sphere surface,
+   * with radial lines from the base sphere to each displaced point.
+   *
+   * @param {Float32Array} fft - Normalized FFT magnitudes.
+   * @param {number}       t   - Current time in seconds.
+   * @param {number}       amp - Amplitude multiplier from UI.
+   * @returns {Object}         - Geometry buffer G.
+   */
+  function buildSphere(fft, t, amp) {
     reset();
     const N   = fft.length;
-    const PHI = (1 + Math.sqrt(5)) / 2;
+    const PHI = (1 + Math.sqrt(5)) / 2; // Golden ratio for Fibonacci spiral.
+
     for (let i = 0; i < N; i++) {
-      const phi   = Math.acos(1 - 2*(i/N));
-      const theta = 2*Math.PI*i/PHI + t*0.5;
-      const m = fft[i];
-      const r = 0.62 + m*amp*0.38;
-      const sp = Math.sin(phi), cp = Math.cos(phi);
-      const st = Math.sin(theta), ct = Math.cos(theta);
-      const x = r*sp*ct, y = r*sp*st, z = r*cp;
-      pt(x,y,z, m, i/N, i*0.3);
-      const r0 = 0.62;
-      ln(r0*sp*ct, r0*sp*st, r0*cp, x,y,z, 0,m, i/N);
+      const phi   = Math.acos(1 - 2 * (i / N));           // Polar angle.
+      const theta = 2 * Math.PI * i / PHI + t * 0.5;      // Azimuthal angle.
+      const mag   = fft[i];
+      const r     = 0.62 + mag * amp * 0.38;
+
+      const sinPhi = Math.sin(phi), cosPhi = Math.cos(phi);
+      const sinTht = Math.sin(theta), cosTht = Math.cos(theta);
+
+      const x = r * sinPhi * cosTht;
+      const y = r * sinPhi * sinTht;
+      const z = r * cosPhi;
+
+      pushPoint(x, y, z, mag, i / N, i * 0.3);
+
+      // Radial line from base sphere to displaced point.
+      const baseR = 0.62;
+      pushLine(
+        baseR * sinPhi * cosTht, baseR * sinPhi * sinTht, baseR * cosPhi,
+        x, y, z,
+        0, mag, i / N
+      );
     }
+
     return G;
   }
 
-  // ── HELIX: 3-strand DNA-like helix ────────────────────────────────────────
-  function helix(fft, t, amp) {
+  /**
+   * Helix mode: three interleaved helical strands rising along the Y axis.
+   *
+   * @param {Float32Array} fft - Normalized FFT magnitudes.
+   * @param {number}       t   - Current time in seconds.
+   * @param {number}       amp - Amplitude multiplier from UI.
+   * @returns {Object}         - Geometry buffer G.
+   */
+  function buildHelix(fft, t, amp) {
     reset();
-    const N = fft.length;
+    const N       = fft.length;
     const STRANDS = 3;
-    for (let s = 0; s < STRANDS; s++) {
-      const off = (s/STRANDS)*Math.PI*2;
-      let px,py,pz,pm;
+
+    for (let strand = 0; strand < STRANDS; strand++) {
+      const strandOffset = (strand / STRANDS) * Math.PI * 2;
+      let prevX, prevY, prevZ, prevMag;
+
       for (let i = 0; i < N; i++) {
-        const frac = i/N;
-        const th = frac*Math.PI*2*6 + t*1.2 + off;
-        const m  = fft[i];
-        const r  = 0.44 + m*amp*0.3;
-        const x  = r*Math.cos(th), z = r*Math.sin(th);
-        const y  = -0.84 + frac*1.68;
-        pt(x,y,z, m, frac, frac*6+s);
-        if (i > 0) ln(px,py,pz, x,y,z, pm,m, frac);
-        px=x; py=y; pz=z; pm=m;
+        const frac  = i / N;
+        const angle = frac * Math.PI * 2 * 6 + t * 1.2 + strandOffset;
+        const mag   = fft[i];
+        const r     = 0.44 + mag * amp * 0.3;
+
+        const x = r * Math.cos(angle);
+        const z = r * Math.sin(angle);
+        const y = -0.84 + frac * 1.68;   // Evenly spaced along Y axis.
+
+        pushPoint(x, y, z, mag, frac, frac * 6 + strand);
+
+        if (i > 0) pushLine(prevX, prevY, prevZ, x, y, z, prevMag, mag, frac);
+
+        prevX = x; prevY = y; prevZ = z; prevMag = mag;
       }
     }
+
     return G;
   }
 
-  // ── TORNADO: 4-layer expanding vortex ─────────────────────────────────────
-  function tornado(fft, t, amp) {
+  /**
+   * Tornado mode: layered horizontal rings that narrow toward the top,
+   * alternating rotation direction per layer.
+   *
+   * @param {Float32Array} fft - Normalized FFT magnitudes.
+   * @param {number}       t   - Current time in seconds.
+   * @param {number}       amp - Amplitude multiplier from UI.
+   * @returns {Object}         - Geometry buffer G.
+   */
+  function buildTornado(fft, t, amp) {
     reset();
-    const N = fft.length;
+    const N      = fft.length;
     const LAYERS = 4;
-    for (let L = 0; L < LAYERS; L++) {
-      const yOff = -0.78 + (L/LAYERS)*1.56;
-      const lf   = L/LAYERS;
-      const baseR = lf * 0.68;
-      let px,py,pz,pm;
+
+    for (let layer = 0; layer < LAYERS; layer++) {
+      const layerFrac  = layer / LAYERS;
+      const yOffset    = -0.78 + layerFrac * 1.56;
+      const baseRadius = layerFrac * 0.68;
+      const rotDir     = layer % 2 === 0 ? 1 : -1;
+      let prevX, prevY, prevZ, prevMag;
+
       for (let i = 0; i < N; i++) {
-        const a = (i/N)*Math.PI*2 + t*(1.5-lf)*(L%2===0?1:-1);
-        const m = fft[i];
-        const r = baseR + m*amp*0.3*(0.3+lf);
-        const x = r*Math.cos(a), z = r*Math.sin(a);
-        const y = yOff + m*amp*0.1;
-        pt(x,y,z, m, i/N, i*0.2+L);
-        if (i > 0) ln(px,py,pz, x,y,z, pm,m, i/N);
-        px=x; py=y; pz=z; pm=m;
+        const angle = (i / N) * Math.PI * 2 + t * (1.5 - layerFrac) * rotDir;
+        const mag   = fft[i];
+        const r     = baseRadius + mag * amp * 0.3 * (0.3 + layerFrac);
+        const x     = r * Math.cos(angle);
+        const z     = r * Math.sin(angle);
+        const y     = yOffset + mag * amp * 0.1;
+
+        pushPoint(x, y, z, mag, i / N, i * 0.2 + layer);
+
+        if (i > 0) pushLine(prevX, prevY, prevZ, x, y, z, prevMag, mag, i / N);
+
+        prevX = x; prevY = y; prevZ = z; prevMag = mag;
       }
     }
+
     return G;
   }
 
-  // ── WAVEFORM: circular waveform (great for music) ─────────────────────────
-  function waveform(fft, t, amp) {
+  /**
+   * Waveform mode: two concentric waveform rings with radial tick lines.
+   *
+   * @param {Float32Array} fft - Normalized FFT magnitudes.
+   * @param {number}       t   - Current time in seconds.
+   * @param {number}       amp - Amplitude multiplier from UI.
+   * @returns {Object}         - Geometry buffer G.
+   */
+  function buildWaveform(fft, t, amp) {
     reset();
-    const N = fft.length;
+    const N     = fft.length;
     const RINGS = 2;
+
     for (let ring = 0; ring < RINGS; ring++) {
-      const baseR = 0.5 + ring*0.32;
-      const dir   = ring%2===0 ? 1 : -1;
-      let px,py,pz,pm;
+      const baseRadius = 0.5 + ring * 0.32;
+      const rotDir     = ring % 2 === 0 ? 1 : -1;
+      let prevX, prevY, prevZ, prevMag;
+
       for (let i = 0; i <= N; i++) {
-        const ii = i % N;
-        const a = (ii/N)*Math.PI*2 + t*0.12*dir;
-        const m = fft[ii];
-        // Waveform extrusion outward
-        const r = baseR + m*amp*0.35 - 0.0;
-        const x = r*Math.cos(a), y = r*Math.sin(a);
-        const z = m*amp*0.3*Math.sin(t*2 + ii*0.2 + ring);
-        pt(x,y,z, m, ii/N, ii*0.3+ring*1.5);
-        if (i > 0) ln(px,py,pz, x,y,z, pm,m, ii/N);
-        px=x; py=y; pz=z; pm=m;
+        const ii    = i % N;
+        const angle = (ii / N) * Math.PI * 2 + t * 0.12 * rotDir;
+        const mag   = fft[ii];
+        const r     = baseRadius + mag * amp * 0.35;
+        const x     = r * Math.cos(angle);
+        const y     = r * Math.sin(angle);
+        const z     = mag * amp * 0.3 * Math.sin(t * 2 + ii * 0.2 + ring);
+
+        pushPoint(x, y, z, mag, ii / N, ii * 0.3 + ring * 1.5);
+
+        if (i > 0) pushLine(prevX, prevY, prevZ, x, y, z, prevMag, mag, ii / N);
+
+        prevX = x; prevY = y; prevZ = z; prevMag = mag;
       }
     }
-    // Vertical bars inward
+
+    // Radial tick lines between inner and outer waveform rings.
     for (let i = 0; i < N; i += 2) {
-      const a = (i/N)*Math.PI*2;
-      const m = fft[i];
-      const r1 = 0.48, r2 = 0.48 + m*amp*0.35;
-      ln(r1*Math.cos(a),r1*Math.sin(a),0, r2*Math.cos(a),r2*Math.sin(a),m*amp*0.2, 0,m, i/N);
+      const angle  = (i / N) * Math.PI * 2;
+      const mag    = fft[i];
+      const innerR = 0.48;
+      const outerR = 0.48 + mag * amp * 0.35;
+      pushLine(
+        innerR * Math.cos(angle), innerR * Math.sin(angle), 0,
+        outerR * Math.cos(angle), outerR * Math.sin(angle), mag * amp * 0.2,
+        0, mag, i / N
+      );
     }
+
     return G;
   }
 
-  return { radial, sphere, helix, tornado, waveform };
+  /* ─── Public API ────────────────────────────────────────────────── */
+  return {
+    radial:   buildRadial,
+    sphere:   buildSphere,
+    helix:    buildHelix,
+    tornado:  buildTornado,
+    waveform: buildWaveform,
+  };
 })();
